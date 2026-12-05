@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://rk-kabilan.github.io/drift/sitemap.xml

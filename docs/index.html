@@ -3,9 +3,60 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Drift: a fast Git desktop client</title>
-<meta name="description" content="Drift is a small, fast desktop app for reviewing and committing git changes on macOS, Windows and Linux.">
+<title>Drift: a fast, free Git client for macOS, Windows and Linux</title>
+<meta name="description" content="Drift is a free, open source Git client and Git GUI for macOS, Windows and Linux. Review diffs, stage changes, commit, switch branches, and push or pull. Native Rust app, light on memory.">
+<meta name="keywords" content="git client, git gui, git desktop client, git diff viewer, open source git client, git client for mac, git client for windows, git client for linux, rust, gpui, drift">
+<meta name="google-site-verification" content="yMILF_9Ub4a5vPZWynJwclTepq0a45W9LXTsh2SbRi8" />
+<meta name="robots" content="index, follow">
+<meta name="author" content="rk-kabilan">
+<meta name="theme-color" content="#2f6fd6">
+<link rel="canonical" href="https://rk-kabilan.github.io/drift/">
 <link rel="icon" type="image/png" href="favicon.png">
+<link rel="apple-touch-icon" href="icon.png">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Drift">
+<meta property="og:title" content="Drift: a fast, free Git client">
+<meta property="og:description" content="A free, open source Git desktop client for macOS, Windows and Linux. Review your changes, stage them, commit.">
+<meta property="og:url" content="https://rk-kabilan.github.io/drift/">
+<meta property="og:image" content="https://rk-kabilan.github.io/drift/screenshot-dark.webp">
+<meta property="og:image:width" content="1396">
+<meta property="og:image:height" content="810">
+<meta property="og:image:alt" content="Drift Git client showing a side-by-side diff, staged and unstaged changes, and the history graph">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Drift: a fast, free Git client">
+<meta name="twitter:description" content="A free, open source Git desktop client for macOS, Windows and Linux. Review your changes, stage them, commit.">
+<meta name="twitter:image" content="https://rk-kabilan.github.io/drift/screenshot-dark.webp">
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Drift",
+  "alternateName": "Drift Git client",
+  "description": "A fast, free and open source Git desktop client for reviewing diffs, staging changes and committing, built with Rust and GPUI.",
+  "applicationCategory": "DeveloperApplication",
+  "applicationSubCategory": "Git client",
+  "operatingSystem": "macOS, Windows, Linux",
+  "url": "https://rk-kabilan.github.io/drift/",
+  "downloadUrl": "https://github.com/rk-kabilan/drift/releases/latest",
+  "image": "https://rk-kabilan.github.io/drift/icon.png",
+  "screenshot": "https://rk-kabilan.github.io/drift/screenshot-light.webp",
+  "license": "https://www.apache.org/licenses/LICENSE-2.0",
+  "isAccessibleForFree": true,
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+  "author": { "@type": "Person", "name": "rk-kabilan", "url": "https://github.com/rk-kabilan" },
+  "codeRepository": "https://github.com/rk-kabilan/drift",
+  "programmingLanguage": "Rust",
+  "featureList": [
+    "Side-by-side and inline diffs with word-level highlights",
+    "Stage files or groups, commit, amend, commit and push",
+    "Branch switching and creation, fetch, pull and push",
+    "Command palette with configurable keyboard shortcuts",
+    "Uses your own git, hooks and commit signing"
+  ]
+}
+</script>
 <style>
   :root {
     --bg: #ffffff;
@@ -105,13 +156,13 @@
         <a class="btn primary" href="https://github.com/rk-kabilan/drift/releases/latest">Download</a>
         <a class="btn" href="https://github.com/rk-kabilan/drift">View on GitHub</a>
       </div>
-      <p class="small">Free for macOS, Windows and Linux. Inspired by VS Code.</p>
+      <p class="small">A free, open source Git GUI for macOS, Windows and Linux. Inspired by VS Code.</p>
     </div>
   </header>
 
   <div class="wrap shot">
-    <img class="light" src="screenshot-light.webp?v=0.2.0" alt="Drift showing a side-by-side diff, staged and unstaged changes, and the history graph" width="1396" height="810">
-    <img class="dark" src="screenshot-dark.webp?v=0.2.0" alt="Drift in dark mode" width="1396" height="810" loading="lazy">
+    <img class="light" src="screenshot-light.webp?v=2026.12.5" alt="Drift showing a side-by-side diff, staged and unstaged changes, and the history graph" width="1396" height="810">
+    <img class="dark" src="screenshot-dark.webp?v=2026.12.5" alt="Drift in dark mode" width="1396" height="810" loading="lazy">
   </div>
 
   <section>
@@ -148,7 +199,7 @@
 
   <section>
     <div class="wrap">
-      <h2>Download</h2>
+      <h2>Download the Drift Git client</h2>
       <div class="downloads">
         <div class="download">
           <h3>macOS</h3>
