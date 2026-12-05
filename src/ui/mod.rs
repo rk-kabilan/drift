@@ -1,4 +1,5 @@
 mod commands;
+mod diff_edit;
 mod diff_pane;
 mod history;
 mod panel;

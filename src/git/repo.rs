@@ -1,6 +1,8 @@
-use std::io::Write;
+use std::io::{Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use git2::{Repository, Status, StatusOptions};
@@ -541,7 +543,7 @@ impl Repo {
 
     /// Pushes the current branch. A branch without an upstream is published to
     /// `origin` (or the only remote) and set to track it.
-    pub fn push(root: &Path) -> Result<()> {
+    pub fn push(root: &Path, cancel: &AtomicBool) -> Result<()> {
         let has_upstream = run_git(
             root,
             &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
@@ -549,7 +551,7 @@ impl Repo {
         )
         .is_ok();
         if has_upstream {
-            return run_git(root, &["push"], None).map(drop);
+            return run_net(root, &["push"], cancel, None, true).map(drop);
         }
         let remotes = run_git(root, &["remote"], None)?;
         let remotes: Vec<&str> = remotes
@@ -566,22 +568,23 @@ impl Repo {
                 _ => bail!("No upstream branch, and more than one remote. Set one with `git push -u <remote> <branch>`."),
             }
         };
-        run_git(root, &["push", "-u", remote, "HEAD"], None).map(drop)
+        run_net(root, &["push", "-u", remote, "HEAD"], cancel, None, true).map(drop)
     }
 
-    pub fn pull(root: &Path) -> Result<()> {
-        run_git(root, &["pull", "--ff-only"], None).map(drop)
+    pub fn pull(root: &Path, cancel: &AtomicBool) -> Result<()> {
+        run_net(root, &["pull", "--ff-only"], cancel, None, true).map(drop)
     }
 
-    pub fn fetch(root: &Path) -> Result<()> {
-        run_git(root, &["fetch", "--all", "--prune"], None).map(drop)
+    pub fn fetch(root: &Path, cancel: &AtomicBool) -> Result<()> {
+        run_net(root, &["fetch", "--all", "--prune"], cancel, None, true).map(drop)
     }
 
     /// The background fetch: like [`Repo::fetch`], but never asks for
-    /// credentials and doesn't start a `git gc` every few seconds.
-    pub fn auto_fetch(root: &Path) -> Result<()> {
+    /// credentials, doesn't start a `git gc` every few seconds, and gives up
+    /// after a couple of minutes so a hung connection can't block later fetches.
+    pub fn auto_fetch(root: &Path, cancel: &AtomicBool) -> Result<()> {
         // Not traced: every few seconds it would push everything else out of the log.
-        run_git_traced(
+        run_net(
             root,
             &[
                 "-c",
@@ -594,7 +597,8 @@ impl Repo {
                 "--quiet",
                 "--no-show-forced-updates",
             ],
-            None,
+            cancel,
+            Some(AUTO_FETCH_TIMEOUT),
             false,
         )
         .map(drop)
@@ -729,8 +733,17 @@ fn run_git(root: &Path, args: &[&str], stdin: Option<&str>) -> Result<String> {
 /// Runs git in `root`. With `trace`, the command line and how long it took go
 /// to the Output log (failures always do).
 fn run_git_traced(root: &Path, args: &[&str], stdin: Option<&str>, trace: bool) -> Result<String> {
-    let started = std::time::Instant::now();
-    let result = run_git_untraced(root, args, stdin);
+    traced(root, args, trace, || run_git_untraced(root, args, stdin))
+}
+
+fn traced(
+    root: &Path,
+    args: &[&str],
+    trace: bool,
+    run: impl FnOnce() -> Result<String>,
+) -> Result<String> {
+    let started = Instant::now();
+    let result = run();
     if trace || result.is_err() {
         let took = started.elapsed();
         let took = if took.as_millis() < 1000 {
@@ -748,7 +761,121 @@ fn run_git_traced(root: &Path, args: &[&str], stdin: Option<&str>, trace: bool) 
     result
 }
 
-fn run_git_untraced(root: &Path, args: &[&str], stdin: Option<&str>) -> Result<String> {
+/// The longest a background fetch may run before it is stopped.
+const AUTO_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Runs a git command that talks to a remote (fetch, pull, push). Such a
+/// command can hang forever on a connection that died while the computer
+/// slept, and every later git command would then wait behind it. So:
+/// - ssh gets keepalives and a connect timeout, and HTTPS a low-speed limit,
+///   so a dead connection fails within about a minute;
+/// - `cancel` stops it at once (Drift sets it when the computer wakes up);
+/// - `timeout`, if given, stops it after that long.
+fn run_net(
+    root: &Path,
+    args: &[&str],
+    cancel: &AtomicBool,
+    timeout: Option<Duration>,
+    trace: bool,
+) -> Result<String> {
+    traced(root, args, trace, || {
+        let mut cmd = git_command(root, args);
+        cmd.stdin(Stdio::null());
+        net_env(root, &mut cmd);
+        // Its own process group, so stopping it also stops the ssh it started.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = cmd
+            .spawn()
+            .context("could not run `git`; is it installed and on PATH?")?;
+        // Read both pipes on their own threads so git never blocks on a full pipe.
+        let reader = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut p) = pipe {
+                    let _ = p.read_to_end(&mut buf);
+                }
+                buf
+            })
+        };
+        let out = reader(child.stdout.take().map(|p| Box::new(p) as _));
+        let err = reader(child.stderr.take().map(|p| Box::new(p) as _));
+        let started = Instant::now();
+        let mut poll = Duration::from_millis(5);
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            let timed_out = timeout.is_some_and(|t| started.elapsed() >= t);
+            if timed_out || cancel.load(Ordering::Relaxed) {
+                stop(&mut child);
+                // The pipe threads end once every process holding the pipes is gone.
+                if timed_out {
+                    bail!(
+                        "git {} took longer than {} s and was stopped",
+                        args.iter()
+                            .find(|a| !a.starts_with('-') && !a.contains('='))
+                            .unwrap_or(&""),
+                        timeout.unwrap_or_default().as_secs()
+                    );
+                }
+                bail!(
+                    "git {} was stopped: the connection was lost while the computer was asleep",
+                    args.iter()
+                        .find(|a| !a.starts_with('-') && !a.contains('='))
+                        .unwrap_or(&"")
+                );
+            }
+            std::thread::sleep(poll);
+            poll = (poll * 2).min(Duration::from_millis(100));
+        };
+        let stdout = out.join().unwrap_or_default();
+        let stderr = err.join().unwrap_or_default();
+        finish(args, status, &stdout, &stderr)
+    })
+}
+
+/// Stops a git process started by [`run_net`], with everything it started.
+fn stop(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(pid) = i32::try_from(child.id()) {
+            // SAFETY: plain syscall; the negative pid names the process group
+            // that `process_group(0)` gave the child.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Environment for git commands that talk to a remote. The user's own ssh
+/// command or HTTP limits, when set, are left alone.
+fn net_env(root: &Path, cmd: &mut Command) {
+    let unset = |name: &str| std::env::var_os(name).is_none();
+    if unset("GIT_HTTP_LOW_SPEED_LIMIT") && unset("GIT_HTTP_LOW_SPEED_TIME") {
+        // Under 1 KB/s for a minute counts as a dead connection.
+        cmd.env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+            .env("GIT_HTTP_LOW_SPEED_TIME", "60");
+    }
+    // Windows users often point git at another ssh (PuTTY, Windows' own); leave theirs.
+    if cfg!(unix) && unset("GIT_SSH_COMMAND") && unset("GIT_SSH") {
+        let configured = Repository::open(root)
+            .and_then(|r| r.config())
+            .and_then(|c| c.get_string("core.sshCommand"))
+            .is_ok();
+        if !configured {
+            cmd.env(
+                "GIT_SSH_COMMAND",
+                "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=20",
+            );
+        }
+    }
+}
+
+fn git_command(root: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     // A GUI app on Windows would otherwise flash a console window for each git run.
     #[cfg(windows)]
@@ -760,13 +887,18 @@ fn run_git_untraced(root: &Path, args: &[&str], stdin: Option<&str>) -> Result<S
     cmd.current_dir(root)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    cmd
+}
+
+fn run_git_untraced(root: &Path, args: &[&str], stdin: Option<&str>) -> Result<String> {
+    let mut cmd = git_command(root, args);
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     let mut child = cmd
         .spawn()
         .context("could not run `git`; is it installed and on PATH?")?;
@@ -776,10 +908,20 @@ fn run_git_untraced(root: &Path, args: &[&str], stdin: Option<&str>) -> Result<S
         }
     }
     let out = child.wait_with_output()?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    finish(args, out.status, &out.stdout, &out.stderr)
+}
+
+/// git's output, or an error with what it printed.
+fn finish(
+    args: &[&str],
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<String> {
+    if !status.success() {
+        let err = String::from_utf8_lossy(stderr).trim().to_string();
         let msg = if err.is_empty() {
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
+            String::from_utf8_lossy(stdout).trim().to_string()
         } else {
             err
         };
@@ -789,7 +931,7 @@ fn run_git_untraced(root: &Path, args: &[&str], stdin: Option<&str>) -> Result<S
             msg
         );
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(String::from_utf8_lossy(stdout).into_owned())
 }
 
 fn has_crlf(bytes: &[u8]) -> bool {
@@ -1106,10 +1248,10 @@ mod tests {
         let remote = f.dir.join("remote.git");
         f.git(&["init", "-q", "--bare", remote.to_str().unwrap()]);
         f.git(&["remote", "add", "origin", remote.to_str().unwrap()]);
-        Repo::push(&f.dir).unwrap();
+        Repo::push(&f.dir, &Default::default()).unwrap();
         let info = f.repo().head_info(false);
         assert!(info.has_upstream);
-        Repo::fetch(&f.dir).unwrap();
+        Repo::fetch(&f.dir, &Default::default()).unwrap();
     }
 
     #[test]
@@ -1125,5 +1267,45 @@ mod tests {
         assert_eq!(info.branch, "main");
         assert!(info.has_upstream);
         assert_eq!((info.ahead, info.behind), (1, 0));
+    }
+
+    /// A remote that never answers (as after sleep): the command is stopped
+    /// on time or when cancelled, together with what it started.
+    #[cfg(unix)]
+    #[test]
+    fn hung_network_command_is_stopped() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("drift-net-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = [
+            "-c",
+            "protocol.ext.allow=always",
+            "ls-remote",
+            "ext::sleep 30",
+        ];
+
+        let started = Instant::now();
+        let never = AtomicBool::new(false);
+        let err = super::run_net(&dir, &args, &never, Some(Duration::from_millis(500)), false)
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(format!("{err}").contains("stopped"), "{err}");
+
+        let started = Instant::now();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let err = super::run_net(&dir, &args, &cancel, None, false).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(format!("{err}").contains("asleep"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

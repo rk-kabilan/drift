@@ -1,7 +1,7 @@
 # Builds every package and publishes them as a GitHub Release.
 #
-# To release: set `version` in Cargo.toml (e.g. 1.0.0), commit, then push a
-# matching tag:  git tag v1.0.0 && git push origin v1.0.0
+# To release: set `version` in Cargo.toml to the date (e.g. 2026.12.5), commit,
+# then push a matching tag:  git tag v2026.12.5 && git push origin v2026.12.5
 # Running the workflow by hand (Actions → Release → Run workflow) publishes the
 # Cargo.toml version too, tagging the chosen commit as v<version>; untick
 # "Publish" to only build the packages as downloadable artifacts.

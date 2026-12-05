@@ -957,10 +957,16 @@ impl Focusable for TextInput {
     }
 }
 
-/// Key bindings for the text box; `secondary` is Cmd on macOS and Ctrl elsewhere.
+/// Key bindings for the text box and for the text in the diff, which edits
+/// the same way; `secondary` is Cmd on macOS and Ctrl elsewhere.
 pub fn key_bindings() -> Vec<gpui::KeyBinding> {
+    let mut all = bindings_for(Some("TextInput"));
+    all.extend(bindings_for(Some("DiffEditor")));
+    all
+}
+
+fn bindings_for(ctx: Option<&'static str>) -> Vec<gpui::KeyBinding> {
     use gpui::KeyBinding;
-    let ctx = Some("TextInput");
     let bindings = vec![
         KeyBinding::new("backspace", Backspace, ctx),
         KeyBinding::new("delete", Delete, ctx),

@@ -1,6 +1,7 @@
 [package]
 name = "drift"
-version = "0.3.1"
+# Date-based: year.month.day, without leading zeros (semver allows none).
+version = "2026.12.5"
 edition = "2021"
 description = "A fast Git desktop client built with Rust and GPUI"
 license = "Apache-2.0"
@@ -21,6 +22,10 @@ async-channel = "2"
 # Embeds the Windows app icon (assets/app-icon/windows/drift.rc) into drift.exe.
 [build-dependencies]
 embed-resource = "3"
+
+# Stops a hung network git command together with the ssh it started.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # On macOS, compile GPUI's Metal shaders when the app starts instead of at build
 # time, so building needs only the Xcode command line tools, not full Xcode.

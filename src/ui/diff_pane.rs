@@ -8,6 +8,7 @@ use gpui::{
     SharedString, StyledText, Window,
 };
 
+use super::diff_edit::{inline_side, line_sel, EditSide, LineSel, TextPos, TextSel};
 use super::sidebar::{file_badge, status_color};
 use super::sidebar::{render_context_menu, MenuItem};
 use super::widgets::{icon, icon_button, tooltip};
@@ -139,13 +140,19 @@ impl Workspace {
         self.update_wrap(cx);
         let count = self.visual_rows();
         let width = self.diff_width.clone();
+        // The diff's text takes focus when clicked: then it can be selected
+        // and copied, and the right side typed into.
+        let (focus, entity) = (self.diff_focus.clone(), cx.entity());
+        let text_area = div()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .flex()
+            .flex_col()
+            .track_focus(&self.diff_focus)
+            .key_context("DiffEditor");
         pane.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .relative()
-                .flex()
-                .flex_col()
+            self.diff_text_actions(text_area, cx)
                 .child(self.render_rows(count, scroll, cx))
                 .children(self.render_scroll_indicators(&t, cx))
                 .child(
@@ -158,7 +165,13 @@ impl Workspace {
                                 window.on_next_frame(|window, _| window.refresh());
                             }
                         },
-                        |_, _, _, _| {},
+                        move |bounds, _, window, cx| {
+                            window.handle_input(
+                                &focus,
+                                gpui::ElementInputHandler::new(bounds, entity.clone()),
+                                cx,
+                            );
+                        },
                     )
                     .absolute()
                     .top_0()
@@ -169,7 +182,7 @@ impl Workspace {
     }
 
     /// Width available to code text on one side, in pixels.
-    fn code_width(&self) -> f32 {
+    pub(super) fn code_width(&self) -> f32 {
         let w = self.diff_width.get();
         if self.diff().is_some_and(|d| d.conflict.is_some()) {
             return w - 44. - 16. - 12.;
@@ -219,7 +232,7 @@ impl Workspace {
     }
 
     /// How far the code can scroll sideways: enough to show the end of the longest line.
-    fn max_h_scroll(&self, cx: &gpui::App) -> f32 {
+    pub(super) fn max_h_scroll(&self, cx: &gpui::App) -> f32 {
         if self.word_wrap(cx) {
             return 0.;
         }
@@ -237,7 +250,12 @@ impl Workspace {
         let mut list = uniform_list(
             "diff-rows",
             count,
-            cx.processor(|this, range: Range<usize>, _window, cx| {
+            cx.processor(|this, range: Range<usize>, window, cx| {
+                let text = TextCtx {
+                    sel: this.active_tab().and_then(|t| t.sel),
+                    caret: this.diff_focus.is_focused(window),
+                    caret_bounds: this.caret_bounds.clone(),
+                };
                 let state = cx.global::<ThemeState>();
                 let t = state.theme.clone();
                 let mono: SharedString = state.mono_font.clone().into();
@@ -260,7 +278,7 @@ impl Workspace {
                         diff.rows.get(row).map(|r| (ix, r, seg))
                     })
                     .map(|(ix, row, seg)| {
-                        render_row(ix, row, seg, diff, arrows, offset, &t, &fonts, cx)
+                        render_row(ix, row, seg, diff, arrows, offset, &t, &fonts, &text, cx)
                     })
                     .collect()
             }),
@@ -1335,6 +1353,36 @@ impl Part {
     }
 }
 
+/// The text selection, for drawing rows.
+struct TextCtx {
+    sel: Option<TextSel>,
+    /// The diff has focus: show the caret.
+    caret: bool,
+    caret_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+}
+
+/// Which line a piece of code is, and what it has of the selection.
+struct TextAt {
+    side: EditSide,
+    /// 0-based line on `side`.
+    line: usize,
+    sel: LineSel,
+    caret_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+}
+
+impl TextCtx {
+    fn at(&self, side: EditSide, s: Option<&Side>) -> Option<TextAt> {
+        let s = s?;
+        let line = s.line.checked_sub(1)?;
+        Some(TextAt {
+            side,
+            line,
+            sel: line_sel(self.sel.as_ref(), side, line, s.text.len(), self.caret),
+            caret_bounds: self.caret_bounds.clone(),
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_row(
     ix: usize,
@@ -1345,6 +1393,7 @@ fn render_row(
     offset: f32,
     t: &Theme,
     fonts: &(SharedString, SharedString),
+    text: &TextCtx,
     cx: &mut Context<Workspace>,
 ) -> gpui::AnyElement {
     let (mono, ui) = fonts;
@@ -1414,6 +1463,8 @@ fn render_row(
             } else {
                 None
             };
+            let left_at = text.at(EditSide::Old, left.as_ref());
+            let right_at = text.at(EditSide::New, right.as_ref());
             base.child(half(
                 left.as_ref(),
                 &left_part,
@@ -1422,6 +1473,8 @@ fn render_row(
                 diff.lang,
                 offset,
                 t,
+                left_at,
+                cx,
             ))
             .child(gutter)
             .child(half(
@@ -1432,6 +1485,8 @@ fn render_row(
                 diff.lang,
                 offset,
                 t,
+                right_at,
+                cx,
             ))
             .when_some(click_target, |d, target| {
                 d.on_click(cx.listener(move |this, _, _, cx| this.set_cursor(target, cx)))
@@ -1490,7 +1545,33 @@ fn render_row(
                         .text_color(t.faint)
                         .child(if first { sign } else { "" }),
                 )
-                .child(code(side, &part, diff.lang, t, ghost, t.ghost, offset))
+                .child(code(
+                    side,
+                    &part,
+                    diff.lang,
+                    t,
+                    ghost,
+                    t.ghost,
+                    offset,
+                    text.at(
+                        if conflict_view {
+                            EditSide::New
+                        } else {
+                            inline_side(side.kind)
+                        },
+                        Some(&Side {
+                            line: if conflict_view || side.kind != LineKind::Removed {
+                                new.unwrap_or(0)
+                            } else {
+                                old.unwrap_or(0)
+                            },
+                            text: side.text.clone(),
+                            kind: side.kind,
+                            changes: Vec::new(),
+                        }),
+                    ),
+                    cx,
+                ))
                 .when_some(block.filter(|_| first_seg), |d, b| {
                     d.child(
                         merge_buttons(b, arrows, diff.change.staged, t, cx)
@@ -1603,6 +1684,7 @@ fn kind_style(kind: LineKind, t: &Theme) -> (Option<Hsla>, &'static str) {
 }
 
 /// One side of a side-by-side row: line number, sign and code.
+#[allow(clippy::too_many_arguments)]
 fn half(
     side: Option<&Side>,
     part: &Part,
@@ -1611,6 +1693,8 @@ fn half(
     lang: Lang,
     offset: f32,
     t: &Theme,
+    text_at: Option<TextAt>,
+    cx: &mut Context<Workspace>,
 ) -> gpui::Div {
     let Some(side) = side else {
         return div()
@@ -1651,9 +1735,12 @@ fn half(
                 .text_color(t.faint)
                 .child(if part.first { sign } else { "" }),
         )
-        .child(code(side, part, lang, t, ghost, t.ghost, offset))
+        .child(code(
+            side, part, lang, t, ghost, t.ghost, offset, text_at, cx,
+        ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn code(
     side: &Side,
     part: &Part,
@@ -1662,6 +1749,8 @@ fn code(
     ghost: Option<String>,
     ghost_color: Hsla,
     offset: f32,
+    text_at: Option<TextAt>,
+    cx: &mut Context<Workspace>,
 ) -> gpui::Div {
     let chg_bg = match side.kind {
         LineKind::Added => Some(t.add_chg),
@@ -1673,6 +1762,7 @@ fn code(
     } else {
         side.text.clone().into()
     };
+    let selected = text_at.as_ref().and_then(|a| a.sel.range.clone());
     let highlights = if part.blank {
         Vec::new()
     } else {
@@ -1681,6 +1771,7 @@ fn code(
             &syntax::highlight(&side.text, lang),
             &side.changes,
             chg_bg,
+            selected.as_ref().map(|r| (r.clone(), t.sel)),
             t,
         )
     };
@@ -1700,10 +1791,16 @@ fn code(
         _ => (text, highlights),
     };
     let offset = if part.range.is_some() { 0. } else { offset };
-    div()
+    let styled = StyledText::new(text).with_highlights(highlights);
+    let layout = styled.layout().clone();
+    // Where this piece starts in its line (a wrapped line comes in pieces).
+    let seg_start = part.range.as_ref().map_or(0, |r| r.start);
+    let seg_end = part.range.as_ref().map_or(side.text.len(), |r| r.end);
+    let mut el = div()
         .flex_1()
         .min_w_0()
         .flex()
+        .relative()
         .overflow_hidden()
         .whitespace_nowrap()
         .pr(px(12.))
@@ -1711,19 +1808,83 @@ fn code(
             div()
                 .flex_none()
                 .when(offset > 0., |d| d.ml(px(-offset)))
-                .child(StyledText::new(text).with_highlights(highlights)),
-        )
-        .when_some(ghost, |d, g| {
-            d.child(
-                div()
-                    .flex_none()
-                    .pl(px(28.))
-                    .italic()
-                    .text_size(px(12.))
-                    .text_color(ghost_color)
-                    .child(g),
+                .child(styled),
+        );
+    if let Some(at) = text_at.filter(|_| !part.blank) {
+        let (tside, line) = (at.side, at.line);
+        // The selection runs on past the line's end.
+        if at.sel.eol && part.last {
+            el = el.child(div().flex_none().w(px(7.)).h_full().bg(t.sel));
+        }
+        let caret = at
+            .sel
+            .caret
+            .filter(|&c| c >= seg_start && (c < seg_end || (c == seg_end && part.last)));
+        if let Some(c) = caret {
+            let (layout, color, cell) = (layout.clone(), t.fg, at.caret_bounds.clone());
+            el = el.child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let x = layout
+                            .position_for_index(c - seg_start)
+                            .map_or(layout.bounds().left(), |p| p.x);
+                        if x < bounds.left() || x > bounds.right() {
+                            return;
+                        }
+                        let caret = gpui::Bounds::new(
+                            gpui::point(x, bounds.top() + px(2.)),
+                            gpui::size(px(1.5), bounds.size.height - px(4.)),
+                        );
+                        window.paint_quad(gpui::fill(caret, color));
+                        cell.set(Some(caret));
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+        }
+        let hit = move |layout: &gpui::TextLayout, at: gpui::Point<gpui::Pixels>| {
+            let b = layout.bounds();
+            let p = gpui::point(at.x.max(b.left()), b.top() + b.size.height / 2.);
+            let ix = match layout.index_for_position(p) {
+                Ok(i) | Err(i) => i,
+            };
+            TextPos {
+                line,
+                col: seg_start + ix.min(layout.len()),
+            }
+        };
+        let down_layout = layout.clone();
+        el = el
+            .cursor_text()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+                    let pos = hit(&down_layout, e.position);
+                    this.text_mouse_down(tside, pos, e.click_count, e.modifiers.shift, window, cx);
+                }),
             )
-        })
+            .on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
+                if this.text_drag {
+                    let pressed = e.pressed_button == Some(gpui::MouseButton::Left);
+                    this.text_mouse_drag(tside, hit(&layout, e.position), pressed, cx);
+                }
+            }));
+    }
+    el.when_some(ghost, |d, g| {
+        d.child(
+            div()
+                .flex_none()
+                .pl(px(28.))
+                .italic()
+                .text_size(px(12.))
+                .text_color(ghost_color)
+                .child(g),
+        )
+    })
 }
 
 /// Combines syntax colors with intra-line change backgrounds into sorted,
@@ -1733,11 +1894,15 @@ fn merge_highlights(
     tokens: &[(Range<usize>, syntax::Token)],
     changes: &[Range<usize>],
     chg_bg: Option<Hsla>,
+    selected: Option<(Range<usize>, Hsla)>,
     t: &Theme,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let mut cuts: Vec<usize> = vec![0, text.len()];
     for (r, _) in tokens {
         cuts.extend([r.start, r.end]);
+    }
+    if let Some((r, _)) = &selected {
+        cuts.extend([r.start.min(text.len()), r.end.min(text.len())]);
     }
     for r in changes {
         cuts.extend([r.start.min(text.len()), r.end.min(text.len())]);
@@ -1755,13 +1920,17 @@ fn merge_highlights(
             .find(|(r, _)| r.start <= a && b <= r.end)
             .map(|(_, k)| *k);
         let changed = changes.iter().any(|r| r.start <= a && b <= r.end);
-        if token.is_none() && !changed {
+        let sel_bg = selected
+            .as_ref()
+            .filter(|(r, _)| r.start <= a && b <= r.end)
+            .map(|(_, c)| *c);
+        if token.is_none() && !changed && sel_bg.is_none() {
             continue;
         }
         let style = HighlightStyle {
             color: token.map(|k| t.token(k)),
             font_style: (token == Some(syntax::Token::Comment)).then_some(FontStyle::Italic),
-            background_color: if changed { chg_bg } else { None },
+            background_color: sel_bg.or(if changed { chg_bg } else { None }),
             ..Default::default()
         };
         out.push((a..b, style));

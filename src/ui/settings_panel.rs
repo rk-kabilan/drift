@@ -442,7 +442,7 @@ impl Workspace {
             cx,
         );
 
-        let current = env!("CARGO_PKG_VERSION");
+        let current = crate::update::VERSION;
         use crate::update::Offer;
         let offer = crate::update::offer(cx);
         let (status, status_color) = match &offer {
