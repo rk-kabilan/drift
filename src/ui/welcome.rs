@@ -313,7 +313,7 @@ impl Workspace {
             this.update_in(cx, |this, window, cx| {
                 this.checking_updates = false;
                 cx.notify();
-                let current = env!("CARGO_PKG_VERSION");
+                let current = crate::update::VERSION;
                 match found {
                     Ok(Some(update)) if crate::update::can_install() => {
                         crate::update::publish(Some(update.clone()), cx);

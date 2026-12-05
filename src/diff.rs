@@ -99,6 +99,9 @@ pub struct ChangeBlock {
 /// A computed diff between two texts.
 pub struct FileDiff {
     old_lines: Vec<Arc<str>>,
+    /// The new side's lines (shared with `old_lines` and the rows; no copies),
+    /// for selecting and editing text.
+    new_lines: Vec<Arc<str>>,
     blocks: Vec<Block>,
     pub added: usize,
     pub removed: usize,
@@ -184,9 +187,22 @@ impl FileDiff {
                 }
             }
         }
-        // Keep the new side's text for context lines in `old_lines`'s place: they are equal.
+        // Unchanged lines share one copy of their text on both sides.
+        let mut new_lines = new_lines;
+        for block in &blocks {
+            if let Block::Equal {
+                old_start,
+                new_start,
+                len,
+            } = block
+            {
+                new_lines[*new_start..new_start + len]
+                    .clone_from_slice(&old_lines[*old_start..old_start + len]);
+            }
+        }
         Self {
             old_lines,
+            new_lines,
             blocks,
             added,
             removed,
@@ -215,6 +231,16 @@ impl FileDiff {
 
     pub fn is_empty(&self) -> bool {
         self.added == 0 && self.removed == 0
+    }
+
+    /// The lines on the old (left) side, as shown.
+    pub fn old_lines(&self) -> &[Arc<str>] {
+        &self.old_lines
+    }
+
+    /// The lines on the new (right) side, as shown.
+    pub fn new_lines(&self) -> &[Arc<str>] {
+        &self.new_lines
     }
 
     /// Display rows for `layout`, with every fold collapsed unless its id is in `expanded`.

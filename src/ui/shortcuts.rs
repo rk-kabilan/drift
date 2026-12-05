@@ -181,6 +181,7 @@ pub fn apply(cx: &mut App) {
     let bindings = bindings(cx.global::<Settings>());
     cx.clear_key_bindings();
     cx.bind_keys(super::text_input::key_bindings());
+    cx.bind_keys(super::diff_edit::key_bindings());
     cx.bind_keys(super::terminal_view::key_bindings());
     cx.bind_keys(super::panel::key_bindings());
     cx.bind_keys(bindings);

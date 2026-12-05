@@ -67,11 +67,11 @@ The macOS app is signed ad hoc, which runs on your own Mac. To share builds with
 
 ### Releasing
 
-`.github/workflows/release.yaml` builds every package on GitHub's macOS, Windows and Linux machines and publishes them as a GitHub Release. To release, set `version` in `Cargo.toml`, commit, and push a matching tag:
+`.github/workflows/release.yaml` builds every package on GitHub's macOS, Windows and Linux machines and publishes them as a GitHub Release. Versions are dates without leading zeros (5 December 2026 is `2026.12.5`). To release, set `version` in `Cargo.toml`, commit, and push a matching tag:
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
+git tag v2026.12.5
+git push origin v2026.12.5
 ```
 
 The tests run first, and the packages build only if they pass. The workflow stops if the tag and `Cargo.toml` disagree. Running it by hand from the Actions tab also publishes the `Cargo.toml` version (tagging that commit); untick **Publish** to only build the packages as downloadable artifacts.

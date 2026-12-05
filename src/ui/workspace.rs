@@ -3,6 +3,8 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
@@ -10,6 +12,7 @@ use gpui::{
     UniformListScrollHandle, Window,
 };
 
+use super::diff_edit::{EditHistory, TextSel};
 use crate::conflict::{ConflictDoc, Resolution};
 use crate::diff::{FileDiff, Layout, Row};
 use crate::git::{Blame, BranchInfo, ChangeKind, FileChange, HeadInfo, Repo, TagInfo};
@@ -234,6 +237,16 @@ pub enum RemoteOp {
     Sync,
 }
 
+impl RemoteOp {
+    fn label(self) -> &'static str {
+        match self {
+            RemoteOp::Fetch | RemoteOp::Sync => "Fetching…",
+            RemoteOp::Pull => "Pulling…",
+            RemoteOp::Push => "Pushing…",
+        }
+    }
+}
+
 /// Which way a merge arrow copies a change block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MergeDirection {
@@ -289,6 +302,8 @@ pub struct DiffState {
     pub right_label: String,
     pub lang: Lang,
     pub blame: Option<Blame>,
+    /// Blame was left out after an edit; the next refresh fills it in.
+    blame_stale: bool,
     pub cursor: Option<CursorLine>,
     /// Where each row starts once long lines are wrapped (only while word wrap is on).
     pub wrap: Option<super::diff_pane::WrapMap>,
@@ -311,6 +326,28 @@ impl DiffState {
             .as_ref()
             .map_or(self.file.max_cols, |c| c.max_cols)
     }
+}
+
+/// The texts behind a tab, as on disk (or in its commit), with column labels.
+pub(super) struct TabSource {
+    pub change: FileChange,
+    pub old: String,
+    pub new: String,
+    pub left_label: String,
+    pub right_label: String,
+}
+
+/// The two texts a tab's diff is drawn from.
+pub(super) struct ShownTexts {
+    pub change: FileChange,
+    pub old: String,
+    pub new: String,
+    pub left_label: String,
+    pub right_label: String,
+    print: u64,
+    conflicted: bool,
+    compare: bool,
+    from_history: bool,
 }
 
 /// A file as changed by a commit in the history graph, shown read-only.
@@ -347,6 +384,10 @@ pub struct Tab {
     /// A conflicted file shown as a diff of its current changes against its
     /// incoming changes, instead of the conflict view.
     pub compare: bool,
+    /// Selected text (or the caret) in the diff.
+    pub sel: Option<TextSel>,
+    /// Undo and redo for text typed into the right side.
+    pub history: EditHistory,
 }
 
 /// Edited text for either side of a diff, waiting to be saved.
@@ -390,6 +431,8 @@ pub struct Workspace {
     /// Recently opened repositories, newest first.
     pub(super) recent: Vec<PathBuf>,
     pub(super) head: HeadInfo,
+    /// The repository has a remote (read on refresh).
+    pub(super) has_remote: bool,
     pub(super) staged: Vec<FileChange>,
     pub(super) unstaged: Vec<FileChange>,
     pub(super) merge_open: bool,
@@ -429,6 +472,18 @@ pub struct Workspace {
     pub(super) history: super::history::History,
     /// A background fetch is running.
     pub(super) auto_fetching: bool,
+    /// Stops the running background fetch.
+    auto_fetch_cancel: Arc<AtomicBool>,
+    /// Focus for the diff's text: selecting, copying, and typing on the right side.
+    pub(super) diff_focus: FocusHandle,
+    /// A text selection is being dragged in the diff.
+    pub(super) text_drag: bool,
+    /// Text being composed with an input method, in the caret's line.
+    pub(super) ime_marked: Option<std::ops::Range<usize>>,
+    /// Where the caret was drawn, for the input method's candidate window.
+    pub(super) caret_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    /// Stops the running fetch, pull or push started by the user.
+    remote_cancel: Arc<AtomicBool>,
     /// Background fetches that failed in a row; each one doubles the wait.
     auto_fetch_failures: u32,
     /// Why the last background fetch failed, shown in the sync tooltip.
@@ -470,6 +525,16 @@ impl Workspace {
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                // Shortcuts reach the workspace only through a focused element.
+                // After sleep (or another app taking over) focus can be gone
+                // altogether, and every shortcut would then do nothing.
+                if window.focused(cx).is_none() {
+                    if this.repo.is_some() {
+                        window.focus(&this.message.focus_handle(cx));
+                    } else {
+                        window.focus(&this.focus_handle);
+                    }
+                }
                 if this.repo.is_none() {
                     // Another window may have opened a repository meanwhile.
                     this.recent = crate::recent::load();
@@ -511,18 +576,31 @@ impl Workspace {
             }
         }));
 
-        // Poll for outside changes (editors, terminals) while the window is in front.
-        let poll = cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_secs(3)).await;
-            let alive = this
-                .update_in(cx, |this, window, cx| {
-                    if window.is_window_active() && this.busy.is_none() {
-                        this.refresh(cx);
-                    }
-                })
-                .is_ok();
-            if !alive {
-                break;
+        // Poll for outside changes (editors, terminals) while the window is in
+        // front, and notice when the computer wakes from sleep: the wall clock
+        // jumps ahead while the monotonic clock (which stops during sleep) doesn't.
+        let poll = cx.spawn_in(window, async move |this, cx| {
+            let mut last = (std::time::Instant::now(), std::time::SystemTime::now());
+            loop {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let now = (std::time::Instant::now(), std::time::SystemTime::now());
+                let awake = now.0.duration_since(last.0);
+                let wall = now.1.duration_since(last.1).unwrap_or_default();
+                let slept = wall.saturating_sub(awake) > Duration::from_secs(10);
+                last = now;
+                let alive = this
+                    .update_in(cx, |this, window, cx| {
+                        if slept {
+                            this.woke_from_sleep(window, cx);
+                        }
+                        if window.is_window_active() && this.busy.is_none() {
+                            this.refresh(cx);
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
             }
         });
 
@@ -532,6 +610,7 @@ impl Workspace {
             welcome_error: None,
             recent: Vec::new(),
             head: HeadInfo::default(),
+            has_remote: false,
             staged: vec![],
             unstaged: vec![],
             merge_open: true,
@@ -559,6 +638,12 @@ impl Workspace {
             user_name: None,
             history: Default::default(),
             auto_fetching: false,
+            auto_fetch_cancel: Default::default(),
+            diff_focus: cx.focus_handle(),
+            text_drag: false,
+            ime_marked: None,
+            caret_bounds: Default::default(),
+            remote_cancel: Default::default(),
             auto_fetch_failures: 0,
             auto_fetch_error: None,
             sidebar_width: SIDEBAR_WIDTH,
@@ -723,6 +808,7 @@ impl Workspace {
                 let dirty =
                     !staged.is_empty() || unstaged.iter().any(|c| c.kind != ChangeKind::Untracked);
                 self.head = repo.head_info(dirty);
+                self.has_remote = repo.has_remote();
                 self.staged = staged;
                 self.unstaged = unstaged;
                 self.note_conflicts();
@@ -851,6 +937,8 @@ impl Workspace {
                 h_scroll: 0.,
                 draft: None,
                 compare: false,
+                sel: None,
+                history: EditHistory::default(),
             };
             match self
                 .tabs
@@ -933,31 +1021,55 @@ impl Workspace {
 
     /// (Re)computes a tab's diff. Keeps fold and cursor state unless `reset_view`.
     fn load_tab(&mut self, ix: usize, reset_view: bool) {
-        let Some(repo) = &self.repo else { return };
+        if let Some(source) = self.tab_source(ix) {
+            self.show_tab(ix, reset_view, source, true);
+        }
+    }
+
+    /// The texts on disk (or in the commit) behind a tab, and its column labels.
+    pub(super) fn tab_source(&self, ix: usize) -> Option<TabSource> {
+        let repo = self.repo.as_ref()?;
         let (staged, path) = (self.tabs[ix].staged, self.tabs[ix].path.clone());
-        let (change, (old, new, mut left_label, mut right_label)) = if let Some(commit) =
-            &self.tabs[ix].commit
-        {
-            let change = FileChange {
-                path: path.clone(),
-                kind: commit.kind,
-                staged: true,
+        let (change, (old, new, left_label, right_label)) =
+            if let Some(commit) = &self.tabs[ix].commit {
+                let change = FileChange {
+                    path: path.clone(),
+                    kind: commit.kind,
+                    staged: true,
+                };
+                let (old, new) = repo
+                    .commit_texts(commit.oid, &path, commit.old_path.as_deref())
+                    .unwrap_or_default();
+                let left = format!("{}^ (parent)", commit.short_sha);
+                let right = format!("{} · {}", commit.short_sha, commit.summary);
+                (change, (old, new, left, right))
+            } else {
+                let change = self.list(staged).iter().find(|c| c.path == path).cloned()?;
+                let texts = repo.change_texts(&change);
+                (change, texts)
             };
-            let (old, new) = repo
-                .commit_texts(commit.oid, &path, commit.old_path.as_deref())
-                .unwrap_or_default();
-            let left = format!("{}^ (parent)", commit.short_sha);
-            let right = format!("{} · {}", commit.short_sha, commit.summary);
-            (change, (old, new, left, right))
-        } else {
-            let Some(change) = self.list(staged).iter().find(|c| c.path == path).cloned() else {
-                return;
-            };
-            let texts = repo.change_texts(&change);
-            (change, texts)
-        };
+        Some(TabSource {
+            change,
+            old,
+            new,
+            left_label,
+            right_label,
+        })
+    }
+
+    /// The two texts a tab shows: its source with unsaved edits applied, or
+    /// for a conflict in compare mode, its current and incoming changes.
+    /// Also says whether the file is shown as a conflict, and in compare mode.
+    pub(super) fn shown_texts(&self, ix: usize, source: TabSource) -> ShownTexts {
+        let TabSource {
+            change,
+            old,
+            new,
+            mut left_label,
+            mut right_label,
+        } = source;
         let from_history = self.tabs[ix].commit.is_some();
-        let tab = &mut self.tabs[ix];
+        let tab = &self.tabs[ix];
         // Unsaved edits replace what is on disk in the view.
         let (old, new) = match &tab.draft {
             Some(draft) => {
@@ -1001,11 +1113,46 @@ impl Workspace {
         } else {
             (old, new)
         };
+        ShownTexts {
+            change,
+            old,
+            new,
+            left_label,
+            right_label,
+            print,
+            conflicted,
+            compare,
+            from_history,
+        }
+    }
+
+    /// Builds a tab's diff from its source. Without `blame`, line blame is
+    /// left out for now (while typing) and filled in by the next refresh.
+    pub(super) fn show_tab(&mut self, ix: usize, reset_view: bool, source: TabSource, blame: bool) {
+        let ShownTexts {
+            change,
+            old,
+            new,
+            left_label,
+            right_label,
+            print,
+            conflicted,
+            compare,
+            from_history,
+        } = self.shown_texts(ix, source);
+        let Some(repo) = &self.repo else { return };
+        let wants_blame =
+            !(from_history || conflicted || change.kind == ChangeKind::Untracked || new.is_empty());
+        let tab = &mut self.tabs[ix];
         if !reset_view {
             if let Some(d) = &mut tab.diff {
                 if d.fingerprint == print && d.change == change {
                     d.left_label = left_label;
                     d.right_label = right_label;
+                    if blame && d.blame_stale {
+                        d.blame_stale = false;
+                        d.blame = repo.blame(&change.path, &new).ok();
+                    }
                     return;
                 }
             }
@@ -1027,13 +1174,12 @@ impl Workspace {
             Some(doc) => doc.rows(),
             None => file.rows(self.layout, &expanded),
         };
-        let blame =
-            if from_history || conflicted || change.kind == ChangeKind::Untracked || new.is_empty()
-            {
-                None
-            } else {
-                repo.blame(&change.path, &new).ok()
-            };
+        let blame_stale = wants_blame && !blame;
+        let blame = if wants_blame && blame {
+            repo.blame(&change.path, &new).ok()
+        } else {
+            None
+        };
         let lang = Lang::for_path(&change.path);
         let cursor = if reset_view {
             first_change_cursor(&rows)
@@ -1056,6 +1202,7 @@ impl Workspace {
             right_label,
             lang,
             blame,
+            blame_stale,
             cursor,
             wrap: None,
             conflict,
@@ -1359,6 +1506,23 @@ impl Workspace {
         .detach();
     }
 
+    /// Sets the right side of tab `ix`'s draft to `text` (`None`, or the text
+    /// on disk: no unsaved edits there).
+    pub(super) fn set_right_text(&mut self, ix: usize, source: &TabSource, text: Option<String>) {
+        let tab = &mut self.tabs[ix];
+        let draft = tab.draft.get_or_insert_with(|| Draft {
+            left: None,
+            right: None,
+            base: fingerprint(&source.old, &source.new),
+        });
+        draft.right = text.filter(|t| *t != source.new);
+        if draft.left.is_none() && draft.right.is_none() {
+            tab.draft = None;
+        }
+        // Editing a preview tab keeps it open, as in an editor.
+        tab.pinned = true;
+    }
+
     pub fn has_unsaved(&self) -> bool {
         self.tabs.iter().any(|t| t.draft.is_some())
     }
@@ -1438,6 +1602,7 @@ impl Workspace {
     pub fn discard_draft(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get_mut(ix) {
             tab.draft = None;
+            tab.history.clear();
             self.load_tab(ix, false);
             cx.notify();
         }
@@ -1714,23 +1879,36 @@ impl Workspace {
             return;
         }
         let root = self.root.clone();
+        // Show at once that something is happening, even while a background
+        // fetch is being stopped.
+        self.busy = Some(op.label().to_string());
+        cx.notify();
+        // The user's command wins over a background fetch: stop it rather
+        // than wait, since it may be stuck on a dead connection.
+        if self.auto_fetching {
+            self.auto_fetch_cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.remote_cancel = cancel.clone();
         cx.spawn(async move |this, cx| {
-            // Let a background fetch finish first, so the two don't fight over refs.
+            // Let the background fetch end first, so the two don't fight over refs.
             while this.read_with(cx, |t, _| t.auto_fetching).unwrap_or(false) {
                 cx.background_executor()
-                    .timer(Duration::from_millis(100))
+                    .timer(Duration::from_millis(50))
                     .await;
             }
             let step = async |label: &'static str,
-                              job: fn(&std::path::Path) -> anyhow::Result<()>,
+                              job: fn(&std::path::Path, &AtomicBool) -> anyhow::Result<()>,
                               cx: &mut gpui::AsyncApp|
                    -> anyhow::Result<()> {
                 this.update(cx, |this, cx| {
                     this.busy = Some(label.to_string());
                     cx.notify();
                 })?;
-                let root = root.clone();
-                let result = cx.background_spawn(async move { job(&root) }).await;
+                let (root, cancel) = (root.clone(), cancel.clone());
+                let result = cx
+                    .background_spawn(async move { job(&root, &cancel) })
+                    .await;
                 this.update(cx, |this, cx| this.refresh(cx))?;
                 result
             };
@@ -1808,14 +1986,15 @@ impl Workspace {
             cx.background_executor()
                 .timer(Duration::from_secs(wait))
                 .await;
-            let Ok(Some(root)) = this.update(cx, |this, cx| this.auto_fetch_due(cx)) else {
+            let Ok(Some((root, cancel))) = this.update(cx, |this, cx| this.auto_fetch_due(cx))
+            else {
                 if this.update(cx, |_, _| ()).is_err() {
                     break;
                 }
                 continue;
             };
             let result = cx
-                .background_spawn(async move { Repo::auto_fetch(&root) })
+                .background_spawn(async move { Repo::auto_fetch(&root, &cancel) })
                 .await;
             let alive = this
                 .update(cx, |this, cx| {
@@ -1847,7 +2026,7 @@ impl Workspace {
 
     /// The repository root, when a background fetch should start now (and
     /// marks it as running).
-    fn auto_fetch_due(&mut self, cx: &mut Context<Self>) -> Option<PathBuf> {
+    fn auto_fetch_due(&mut self, cx: &mut Context<Self>) -> Option<(PathBuf, Arc<AtomicBool>)> {
         if !cx.global::<crate::settings::Settings>().auto_fetch
             || self.auto_fetching
             || self.busy.is_some()
@@ -1859,7 +2038,36 @@ impl Workspace {
             return None;
         }
         self.auto_fetching = true;
-        Some(self.root.clone())
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.auto_fetch_cancel = cancel.clone();
+        Some((self.root.clone(), cancel))
+    }
+
+    /// The computer just woke from sleep. Network connections made before it
+    /// slept are dead, and a git command still waiting on one would hold up
+    /// every later command (shortcuts included), so stop those commands and
+    /// start background fetching afresh.
+    fn woke_from_sleep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        log::info!("woke from sleep");
+        if self.auto_fetching || self.busy.is_some() {
+            crate::output::push(
+                crate::output::Level::Info,
+                Some(&self.root),
+                "The computer woke from sleep: stopping git commands left waiting on the network.",
+            );
+        }
+        self.auto_fetch_cancel.store(true, Ordering::Relaxed);
+        self.remote_cancel.store(true, Ordering::Relaxed);
+        self.auto_fetch_failures = 0;
+        self.auto_fetch_error = None;
+        if window.focused(cx).is_none() {
+            if self.repo.is_some() {
+                window.focus(&self.message.focus_handle(cx));
+            } else {
+                window.focus(&self.focus_handle);
+            }
+        }
+        cx.notify();
     }
 
     /// Turns word wrap in the diff on or off, and remembers it.

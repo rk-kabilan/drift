@@ -27,6 +27,9 @@ const DOWNLOAD: &str = "https://github.com/rk-kabilan/drift/releases/download";
 const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const CACHE: &str = "update-check";
 
+/// The running version: a date like 2026.12.5.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// A release newer than the running version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Update {
@@ -47,7 +50,7 @@ pub fn enabled(cx: &gpui::App) -> bool {
 /// The newest release known from the last check, if it is newer than this build.
 pub fn cached() -> Option<Update> {
     let (_, version, url) = read_cache()?;
-    is_newer(&version, env!("CARGO_PKG_VERSION")).then_some(Update { version, url })
+    is_newer(&version, VERSION).then_some(Update { version, url })
 }
 
 /// Whether a day has passed since the last check.
@@ -578,5 +581,9 @@ mod tests {
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("0.0.9", "0.1.0"));
         assert!(!is_newer("garbage", "0.1.0"));
+        // Date versions are newer than any 0.x.
+        assert!(is_newer("2026.12.5", "0.3.1"));
+        assert!(is_newer("2026.12.10", "2026.12.5"));
+        assert!(is_newer("2027.1.2", "2026.12.31"));
     }
 }

@@ -174,6 +174,30 @@ impl Workspace {
             )
     }
 
+    /// What the big button does: Commit while any file has changes; with a
+    /// clean tree, Pull when the branch is behind its upstream, else Push when
+    /// it is ahead (Publish Branch when it has no upstream yet).
+    fn primary_action(&self) -> Primary {
+        let clean = self.staged.is_empty() && self.unstaged.is_empty();
+        let head = &self.head;
+        // No commits yet, or HEAD detached (no branch to pull or push).
+        let on_branch = head
+            .short_sha
+            .as_ref()
+            .is_some_and(|sha| *sha != head.branch);
+        if !clean || !self.has_remote || !on_branch {
+            Primary::Commit
+        } else if !head.has_upstream {
+            Primary::Publish
+        } else if head.behind > 0 {
+            Primary::Pull(head.behind)
+        } else if head.ahead > 0 {
+            Primary::Push(head.ahead)
+        } else {
+            Primary::Commit
+        }
+    }
+
     fn render_commit_box(
         &mut self,
         t: &Theme,
@@ -182,10 +206,17 @@ impl Workspace {
     ) -> impl IntoElement {
         let busy = self.busy.clone();
         let menu_open = self.menu == Some(Menu::Commit);
+        let primary = self.primary_action();
+        let (primary_icon, primary_label) = match primary {
+            Primary::Commit => ("check", "Commit".to_string()),
+            Primary::Pull(n) => ("pull", format!("Pull ({n})")),
+            Primary::Push(n) => ("push", format!("Push ({n})")),
+            Primary::Publish => ("cloud", "Publish Branch".to_string()),
+        };
         let commit_label: SharedString = busy
             .clone()
             .map(SharedString::from)
-            .unwrap_or("Commit".into());
+            .unwrap_or(primary_label.into());
         let accent_hover = t.accent_hover;
         div()
             .flex_none()
@@ -227,10 +258,14 @@ impl Workspace {
                             .cursor_pointer()
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .hover(move |s| s.bg(accent_hover))
-                            .when(busy.is_none(), |d| d.child(icon("check", t.on_accent)))
+                            .when(busy.is_none(), |d| d.child(icon(primary_icon, t.on_accent)))
                             .child(commit_label)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.commit(CommitMode::Staged, window, cx)
+                            .on_click(cx.listener(move |this, _, window, cx| match primary {
+                                Primary::Commit => this.commit(CommitMode::Staged, window, cx),
+                                Primary::Pull(_) => this.remote(RemoteOp::Pull, cx),
+                                Primary::Push(_) | Primary::Publish => {
+                                    this.remote(RemoteOp::Push, cx)
+                                }
                             })),
                     )
                     .child(div().w(px(1.)).my(px(4.)).bg(t.on_accent.opacity(0.35)))
@@ -1044,4 +1079,16 @@ fn menu_panel(t: &Theme, items: Vec<MenuItem>, cx: &mut Context<Workspace>) -> g
         .rounded(px(6.))
         .shadow_lg()
         .children(rows)
+}
+
+/// The action of the big button under the commit message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Primary {
+    Commit,
+    /// Pull this many commits.
+    Pull(usize),
+    /// Push this many commits.
+    Push(usize),
+    /// Push a branch that has no upstream yet.
+    Publish,
 }
