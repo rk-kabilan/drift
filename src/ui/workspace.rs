@@ -431,6 +431,8 @@ pub struct Workspace {
     /// Recently opened repositories, newest first.
     pub(super) recent: Vec<PathBuf>,
     pub(super) head: HeadInfo,
+    /// The repository has a remote (read on refresh).
+    pub(super) has_remote: bool,
     pub(super) staged: Vec<FileChange>,
     pub(super) unstaged: Vec<FileChange>,
     pub(super) merge_open: bool,
@@ -608,6 +610,7 @@ impl Workspace {
             welcome_error: None,
             recent: Vec::new(),
             head: HeadInfo::default(),
+            has_remote: false,
             staged: vec![],
             unstaged: vec![],
             merge_open: true,
@@ -805,6 +808,7 @@ impl Workspace {
                 let dirty =
                     !staged.is_empty() || unstaged.iter().any(|c| c.kind != ChangeKind::Untracked);
                 self.head = repo.head_info(dirty);
+                self.has_remote = repo.has_remote();
                 self.staged = staged;
                 self.unstaged = unstaged;
                 self.note_conflicts();
